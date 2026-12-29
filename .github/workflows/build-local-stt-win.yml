@@ -106,7 +106,7 @@ jobs:
       - name: Prepare Libraries (Release)
         run: |
           set CARGO_INCREMENTAL=0
-          %TBUILD%\%REPO_NAME%\Telegram\build\prepare\win.bat skip-debug silent
+          %TBUILD%\%REPO_NAME%\Telegram\build\prepare\win.bat silent
 
       - name: Free up disk space
         shell: bash
