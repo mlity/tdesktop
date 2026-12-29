@@ -585,7 +585,8 @@ QSize Document::countOptimalSize() {
 		const auto transcribes = &session->api().transcribes();
 		const auto media = _parent->data()->media();
 		const auto restricted = !session->premium()
-			&& !transcribes->onDevice(_realParent);
+			&& !transcribes->onDevice(_realParent)
+			&& !transcribes->localSttEnabled(_realParent);
 		if ((media && media->ttlSeconds())
 			|| IsHostedInstantViewMedia(_parent)
 			|| _realParent->isScheduled()
@@ -622,7 +623,9 @@ QSize Document::countOptimalSize() {
 				: entry.toolong
 				? tr::italic(tr::lng_audio_transcribe_long(tr::now))
 				: entry.failed
-				? tr::italic(tr::lng_attach_failed(tr::now))
+				? tr::italic((entry.local && !entry.result.isEmpty())
+					? entry.result
+					: tr::lng_attach_failed(tr::now))
 				: entry.unrecognized
 				? tr::italic(tr::lng_dictation_no_words(tr::now))
 				: TextWithEntities{ entry.result }.append(

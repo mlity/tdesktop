@@ -1,0 +1,7 @@
+{
+  "enabled": true,
+  "url": "http://127.0.0.1:8765/transcribe",
+  "health_url": "http://127.0.0.1:8765/health",
+  "timeout_sec": 180,
+  "field_name": "file"
+}

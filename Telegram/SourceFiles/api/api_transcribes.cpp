@@ -9,8 +9,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "api/api_text_entities.h"
 #include "apiwrap.h"
+#include "core/file_location.h"
 #include "data/data_channel.h"
 #include "data/data_document.h"
+#include "data/data_document_media.h"
 #include "data/data_peer.h"
 #include "data/data_session.h"
 #include "history/history.h"
@@ -21,17 +23,49 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "main/main_app_config.h"
 #include "main/main_session.h"
 #include "main/main_session_settings.h"
+#include "settings.h"
 #include "settings/sections/settings_dictation.h"
 #include "speech/speech_settings.h"
 #include "speech/speech_transcriber.h"
 #include "spellcheck/spellcheck_types.h"
+#include "storage/file_download.h"
 #include "ui/layers/generic_box.h"
 #include "window/window_session_controller.h"
+
+#include <algorithm>
+
+#include <QtCore/QDir>
+#include <QtCore/QFile>
+#include <QtCore/QFileInfo>
+#include <QtCore/QJsonDocument>
+#include <QtCore/QJsonObject>
+#include <QtCore/QSaveFile>
+#include <QtCore/QTimer>
+#include <QtCore/QUrl>
+#include <QtNetwork/QHttpMultiPart>
+#include <QtNetwork/QNetworkAccessManager>
+#include <QtNetwork/QNetworkReply>
+#include <QtNetwork/QNetworkRequest>
 
 namespace Api {
 namespace {
 
 constexpr auto kShownTextLimit = 0x8000; // Ui::Text::String parses no more
+
+[[nodiscard]] bool IsLocalhostUrl(const QString &raw) {
+	const auto url = QUrl::fromUserInput(raw);
+	if (!url.isValid()) {
+		return false;
+	}
+	const auto host = url.host().toLower();
+	return (host == u"127.0.0.1"_q)
+		|| (host == u"localhost"_q)
+		|| (host == u"::1"_q);
+}
+
+[[nodiscard]] QString LocalSttCachePath() {
+	return cWorkingDir() + u"tdata/local_stt_cache.json"_q;
+}
 
 [[nodiscard]] DocumentData *ItemDocument(not_null<HistoryItem*> item) {
 	const auto media = item->media();
@@ -72,6 +106,8 @@ void ShowDictationSettings(not_null<HistoryItem*> item) {
 Transcribes::Transcribes(not_null<ApiWrap*> api)
 : _session(&api->session())
 , _api(&api->instance()) {
+	loadLocalSttConfig();
+	loadLocalSttCache();
 	crl::on_main(_session, [=] {
 		Speech::VoiceOnDeviceValue(
 			_session
@@ -87,7 +123,9 @@ Transcribes::Transcribes(not_null<ApiWrap*> api)
 	});
 }
 
-Transcribes::~Transcribes() = default;
+Transcribes::~Transcribes() {
+	*_localAlive = false;
+}
 
 bool Transcribes::isRated(not_null<HistoryItem*> item) const {
 	const auto transcriptionId = entry(item).transcriptionId;
@@ -157,6 +195,18 @@ crl::time Transcribes::trialsMaxLengthMs() const {
 
 void Transcribes::toggle(not_null<HistoryItem*> item) {
 	const auto id = item->fullId();
+	if (localSttEnabled(item)) {
+		const auto &cur = entry(item);
+		if (cur.pending || cur.requestId) {
+			return;
+		}
+		if (cur.shown && !cur.failed && !cur.result.isEmpty()) {
+			return;
+		}
+		transcribeLocalHttp(item);
+		_session->data().requestItemResize(item);
+		return;
+	}
 	auto i = _map.find(id);
 	if (i == _map.end()) {
 		if (onDevice(item)) {
@@ -200,8 +250,40 @@ void Transcribes::toggleSummary(not_null<HistoryItem*> item) {
 const Transcribes::Entry &Transcribes::entry(
 		not_null<HistoryItem*> item) const {
 	static auto empty = Entry();
-	const auto i = _map.find(item->fullId());
-	return (i != _map.end()) ? i->second : empty;
+	const auto id = item->fullId();
+	const auto i = _map.find(id);
+	if (i != _map.end()) {
+		return i->second;
+	}
+	if (localSttEnabled(item)) {
+		const auto key = LocalCacheKey(id);
+		const auto cached = _localSttCache.find(key);
+		if (cached != _localSttCache.end() && !cached->second.isEmpty()) {
+			auto &inserted = _map.emplace(id, Entry{
+				.result = cached->second,
+				.shown = true,
+				.local = true,
+			}).first->second;
+			return inserted;
+		}
+	}
+	return empty;
+}
+
+bool Transcribes::localSttEnabled(not_null<HistoryItem*> item) const {
+	if (!_localSttConfig.enabled) {
+		return false;
+	}
+	const auto document = ItemDocument(item);
+	return document && document->isVoiceMessage();
+}
+
+bool Transcribes::localSttCompleted(not_null<HistoryItem*> item) const {
+	if (!localSttEnabled(item)) {
+		return false;
+	}
+	const auto &e = entry(item);
+	return e.shown && !e.pending && !e.failed && !e.result.isEmpty();
 }
 
 bool Transcribes::onDevice(not_null<HistoryItem*> item) const {
@@ -406,6 +488,271 @@ void Transcribes::requestResize(FullMsgId id) {
 	if (const auto item = _session->data().message(id)) {
 		_session->data().requestItemResize(item);
 	}
+}
+
+QString Transcribes::LocalCacheKey(FullMsgId id) {
+	return QString::number(id.peer.value)
+		+ u'_'
+		+ QString::number(id.msg.bare);
+}
+
+void Transcribes::loadLocalSttConfig() {
+	if (_localSttConfigLoaded) {
+		return;
+	}
+	_localSttConfigLoaded = true;
+	const auto candidates = {
+		cExeDir() + u"local_stt.json"_q,
+		cWorkingDir() + u"local_stt.json"_q,
+	};
+	for (const auto &path : candidates) {
+		QFile f(path);
+		if (!f.exists() || !f.open(QIODevice::ReadOnly)) {
+			continue;
+		}
+		const auto doc = QJsonDocument::fromJson(f.readAll());
+		if (!doc.isObject()) {
+			continue;
+		}
+		const auto obj = doc.object();
+		if (obj.contains(u"enabled"_q)) {
+			_localSttConfig.enabled = obj.value(u"enabled"_q).toBool(true);
+		}
+		if (obj.contains(u"url"_q)) {
+			const auto val = obj.value(u"url"_q).toString().trimmed();
+			if (!val.isEmpty()) {
+				_localSttConfig.url = val;
+			}
+		}
+		if (obj.contains(u"health_url"_q)) {
+			const auto val = obj.value(u"health_url"_q).toString().trimmed();
+			if (!val.isEmpty()) {
+				_localSttConfig.healthUrl = val;
+			}
+		}
+		if (obj.contains(u"timeout_sec"_q)) {
+			const auto sec = obj.value(u"timeout_sec"_q).toInt(180);
+			_localSttConfig.timeoutSec = std::clamp(sec, 5, 600);
+		}
+		if (obj.contains(u"field_name"_q)) {
+			const auto val = obj.value(u"field_name"_q).toString().trimmed();
+			if (!val.isEmpty()) {
+				_localSttConfig.fieldName = val;
+			}
+		}
+		break;
+	}
+}
+
+void Transcribes::loadLocalSttCache() {
+	if (_localSttCacheLoaded) {
+		return;
+	}
+	_localSttCacheLoaded = true;
+	QFile f(LocalSttCachePath());
+	if (!f.exists() || !f.open(QIODevice::ReadOnly)) {
+		return;
+	}
+	const auto doc = QJsonDocument::fromJson(f.readAll());
+	if (!doc.isObject()) {
+		return;
+	}
+	const auto obj = doc.object();
+	for (auto it = obj.begin(); it != obj.end(); ++it) {
+		const auto text = it.value().toString().trimmed();
+		if (!text.isEmpty()) {
+			_localSttCache.emplace(it.key(), text);
+		}
+	}
+}
+
+void Transcribes::saveLocalSttCache() const {
+	const auto path = LocalSttCachePath();
+	QDir().mkpath(QFileInfo(path).absolutePath());
+	QJsonObject obj;
+	for (const auto &[k, v] : _localSttCache) {
+		obj.insert(k, v);
+	}
+	QSaveFile out(path);
+	if (out.open(QIODevice::WriteOnly)) {
+		out.write(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+		out.commit();
+	}
+}
+
+void Transcribes::transcribeLocalHttp(not_null<HistoryItem*> item) {
+	if (!item->isHistoryEntry() || item->isLocal()) {
+		return;
+	}
+	const auto document = ItemDocument(item);
+	if (!document || !document->isVoiceMessage()) {
+		return;
+	}
+	const auto id = item->fullId();
+	if (!IsLocalhostUrl(_localSttConfig.url)) {
+		finishLocalHttp(
+			id,
+			false,
+			u"Local STT blocked: URL must be localhost/127.0.0.1"_q);
+		return;
+	}
+	auto &e = _map[id];
+	e.shown = true;
+	e.pending = true;
+	e.failed = false;
+	e.toolong = false;
+	e.unrecognized = false;
+	e.local = true;
+	e.result = QString();
+	requestResize(id);
+
+	const auto media = document->createMediaView();
+	const auto startUpload = [=](
+			const std::shared_ptr<Data::DocumentMedia> &loadedMedia) {
+		QByteArray bytes = loadedMedia->bytes();
+		QString fname = document->filename();
+		if (fname.isEmpty()) {
+			fname = u"voice.ogg"_q;
+		}
+		if (bytes.isEmpty()) {
+			const auto location = document->location(true);
+			if (location.accessEnable()) {
+				QFile f(location.name());
+				if (f.open(QIODevice::ReadOnly)) {
+					bytes = f.readAll();
+				}
+				location.accessDisable();
+			}
+		}
+		if (bytes.isEmpty()) {
+			finishLocalHttp(
+				id,
+				false,
+				u"Could not read downloaded voice audio"_q);
+			return;
+		}
+		sendLocalHttpAudio(id, bytes, fname);
+	};
+
+	if (media->loaded(true)) {
+		startUpload(media);
+		return;
+	}
+	if (document->size > Storage::kMaxFileInMemory) {
+		finishLocalHttp(id, false, u"Voice file too large"_q);
+		return;
+	}
+	if (!document->loading()) {
+		document->save(id, QString());
+	}
+	auto &lifetime = _localHttpDownloads[id];
+	lifetime.destroy();
+	document->owner().documentLoadProgress(
+	) | rpl::filter([=](not_null<DocumentData*> doc) {
+		return (doc == document);
+	}) | rpl::on_next([=](not_null<DocumentData*> doc) {
+		if (media->loaded(true)) {
+			_localHttpDownloads.remove(id);
+			startUpload(media);
+		} else if (!doc->loading()) {
+			_localHttpDownloads.remove(id);
+			finishLocalHttp(id, false, u"Voice download failed"_q);
+		}
+	}, lifetime);
+}
+
+void Transcribes::sendLocalHttpAudio(
+		FullMsgId id,
+		const QByteArray &bytes,
+		const QString &filename) {
+	if (!_localHttp) {
+		_localHttp = std::make_unique<QNetworkAccessManager>();
+	}
+	auto *multiPart = new QHttpMultiPart(QHttpMultiPart::FormDataType);
+	QHttpPart audioPart;
+	const auto safeName = filename.isEmpty() ? u"voice.ogg"_q : filename;
+	audioPart.setHeader(
+		QNetworkRequest::ContentDispositionHeader,
+		QVariant(u"form-data; name=\"%1\"; filename=\"%2\""_q.arg(
+			_localSttConfig.fieldName,
+			safeName)));
+	audioPart.setHeader(
+		QNetworkRequest::ContentTypeHeader,
+		QVariant(u"audio/ogg"_q));
+	audioPart.setBody(bytes);
+	multiPart->append(audioPart);
+
+	QNetworkRequest req(QUrl::fromUserInput(_localSttConfig.url));
+	auto *reply = _localHttp->post(req, multiPart);
+	multiPart->setParent(reply);
+
+	auto *timer = new QTimer(reply);
+	timer->setSingleShot(true);
+	const auto timedOut = std::make_shared<bool>(false);
+	QObject::connect(timer, &QTimer::timeout, reply, [=] {
+		*timedOut = true;
+		reply->abort();
+	});
+	timer->start(_localSttConfig.timeoutSec * 1000);
+
+	const auto alive = _localAlive;
+	QObject::connect(reply, &QNetworkReply::finished, reply, [=] {
+		timer->stop();
+		const auto raw = reply->readAll();
+		const auto netErr = reply->error();
+		const auto errStr = reply->errorString();
+		reply->deleteLater();
+		if (!*alive) {
+			return;
+		}
+
+		if (*timedOut) {
+			finishLocalHttp(id, false, u"Local STT timed out"_q);
+			return;
+		}
+		if (netErr != QNetworkReply::NoError && raw.isEmpty()) {
+			finishLocalHttp(
+				id,
+				false,
+				u"Local STT unavailable (%1): %2"_q.arg(
+					_localSttConfig.url,
+					errStr));
+			return;
+		}
+		const auto doc = QJsonDocument::fromJson(raw);
+		if (!doc.isObject()) {
+			finishLocalHttp(id, false, u"Invalid JSON from local STT"_q);
+			return;
+		}
+		const auto obj = doc.object();
+		if (obj.contains(u"error"_q)) {
+			finishLocalHttp(id, false, obj.value(u"error"_q).toString());
+			return;
+		}
+		const auto text = obj.value(u"text"_q).toString().trimmed();
+		if (text.isEmpty()) {
+			finishLocalHttp(id, false, u"No speech recognized"_q);
+			return;
+		}
+		finishLocalHttp(id, true, text);
+	});
+}
+
+void Transcribes::finishLocalHttp(
+		FullMsgId id,
+		bool ok,
+		const QString &textOrError) {
+	auto &e = _map[id];
+	e.shown = true;
+	e.pending = false;
+	e.local = true;
+	e.failed = !ok;
+	e.result = textOrError;
+	if (ok) {
+		_localSttCache[LocalCacheKey(id)] = textOrError;
+		saveLocalSttCache();
+	}
+	requestResize(id);
 }
 
 void Transcribes::summarize(not_null<HistoryItem*> item) {

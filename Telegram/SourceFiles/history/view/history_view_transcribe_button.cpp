@@ -60,7 +60,8 @@ void ClipPainterForLock(QPainter &p, bool roundview, const QRect &r) {
 	if (summarize) {
 		return transcribes->summary(item).premiumRequired;
 	}
-	if (transcribes->onDevice(item)
+	if (transcribes->localSttEnabled(item)
+		|| transcribes->onDevice(item)
 		|| transcribes->freeFor(item)
 		|| transcribes->trialsCount()) {
 		return false;
@@ -129,6 +130,10 @@ void TranscribeButton::paint(
 	auto hq = PainterHighQualityEnabler(p);
 	const auto opened = _openedAnimation.value(_opened ? 1. : 0.);
 	const auto stm = context.messageStyle();
+	const auto localDone = !_roundview
+		&& !_summarize
+		&& _item->history()->session().api().transcribes().localSttCompleted(
+			_item);
 	if (_roundview || _summarize) {
 		_lastPaintedPoint = { x, y };
 		const auto r = QRect(QPoint(x, y), size());
@@ -309,6 +314,9 @@ void TranscribeButton::paint(
 		}
 	}
 	const auto r = QRect{ QPoint(x, y), size() };
+	if (localDone) {
+		p.setOpacity(0.45);
+	}
 	p.drawRoundedRect(r, radius, radius);
 	if (opened > 0.) {
 		if (opened != 1.) {
@@ -382,6 +390,13 @@ ClickHandlerPtr TranscribeButton::link() {
 			return;
 		}
 		auto &transcribes = session->api().transcribes();
+		if (!summarize && transcribes.localSttEnabled(item)) {
+			const auto &cur = transcribes.entry(item);
+			if (cur.pending || cur.requestId || transcribes.localSttCompleted(item)) {
+				return;
+			}
+			return transcribes.toggle(item);
+		}
 		if (session->premium()
 			|| (!summarize && transcribes.onDevice(item))) {
 			return summarize
@@ -434,6 +449,13 @@ bool TranscribeButton::contains(const QPoint &p) {
 }
 
 void TranscribeButton::addRipple(Fn<void()> callback) {
+	if (!_roundview
+		&& !_summarize
+		&& (_loading
+			|| _item->history()->session().api().transcribes().localSttCompleted(
+				_item))) {
+		return;
+	}
 	if (!_ripple) {
 		_ripple = std::make_unique<Ui::RippleAnimation>(
 			st::defaultRippleAnimation,
