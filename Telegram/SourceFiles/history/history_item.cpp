@@ -3131,6 +3131,9 @@ void HistoryItem::clearMediaAsExpired() {
 	if (!media || !media->ttlSeconds()) {
 		return;
 	}
+	if (media->photo() && Api::UnlockTtlPhotos()) {
+		return;
+	}
 	unarmMediaDestroy();
 	const auto wasServiceMessage = _isServiceMessage;
 	if (const auto document = media->document()) {
@@ -3451,8 +3454,9 @@ bool HistoryItem::allowsReschedule() const {
 bool HistoryItem::allowsForward() const {
 	return !isService()
 		&& (isRegular() || isEphemeral())
-		&& !forbidsForward()
-		&& history()->peer->allowsForwarding()
+		&& (!forbidsForward() || Api::AllowProtectedSaveForward())
+		&& (history()->peer->allowsForwarding()
+			|| Api::AllowProtectedSaveForward())
 		&& (!_media || _media->allowsForward());
 }
 
@@ -3528,10 +3532,16 @@ bool HistoryItem::forbidsForward() const {
 
 bool HistoryItem::forbidsSaving() const {
 	if (forbidsForward()) {
-		return true;
-	} else if (_media && _media->ttlSeconds()) {
-		return true;
-	} else if (const auto invoice = _media ? _media->invoice() : nullptr) {
+		if (!Api::AllowProtectedSaveForward()) {
+			return true;
+		}
+	}
+	if (_media && _media->ttlSeconds()) {
+		if (!(_media->photo() && Api::UnlockTtlPhotos())) {
+			return true;
+		}
+	}
+	if (const auto invoice = _media ? _media->invoice() : nullptr) {
 		return HasExtendedMedia(*invoice);
 	}
 	return false;
@@ -3539,7 +3549,8 @@ bool HistoryItem::forbidsSaving() const {
 
 bool HistoryItem::allowsMediaDownloadControls() const {
 	return !forbidsSaving()
-		&& _history->peer->allowsForwarding()
+		&& (_history->peer->allowsForwarding()
+			|| Api::AllowProtectedSaveForward())
 		&& (!_media || _media->allowsForward());
 }
 

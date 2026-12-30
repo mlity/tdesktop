@@ -70,6 +70,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_chat.h"
 #include "data/data_chat_filters.h"
 #include "data/data_chat_participant_status.h"
+#include "data/data_document.h"
+#include "data/data_document_media.h"
 #include "data/data_drafts.h"
 #include "data/data_folder.h"
 #include "data/data_forum.h"
@@ -78,6 +80,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_history_messages.h"
 #include "data/data_media_types.h"
 #include "data/data_message_reaction_id.h"
+#include "data/data_photo.h"
+#include "data/data_photo_media.h"
 #include "data/data_premium_limits.h"
 #include "data/data_saved_messages.h"
 #include "data/data_saved_music.h"
@@ -119,6 +123,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "window/window_controller.h"
 #include "window/window_lock_widgets.h"
 #include "window/window_session_controller.h"
+
+#include <QtCore/QBuffer>
 
 namespace {
 
@@ -4188,6 +4194,178 @@ FullMsgId ApiWrap::forwardMessages(
 		FnMut<void()> &&successCallback,
 		Fn<void(const MessageIdsList&)> sentCallback) {
 	Expects(!draft.items.empty());
+
+	const auto isProtectedOrTtlPhoto = [](not_null<HistoryItem*> item) {
+		const auto media = item->media();
+		const auto ttlPhoto = media && media->photo() && media->ttlSeconds();
+		return item->forbidsForward()
+			|| !item->history()->peer->allowsForwarding()
+			|| ttlPhoto;
+	};
+	if (ranges::any_of(draft.items, isProtectedOrTtlPhoto)) {
+		auto normalItems = HistoryItemsList();
+		auto protectedItems = HistoryItemsList();
+		for (const auto &item : draft.items) {
+			if (isProtectedOrTtlPhoto(item)) {
+				protectedItems.push_back(item);
+			} else {
+				normalItems.push_back(item);
+			}
+		}
+
+		const auto dropCaptions =
+			(draft.options == Data::ForwardOptions::NoNamesAndCaptions);
+		auto buildPreparedFromItem = [&](
+				not_null<HistoryItem*> item,
+				bool withCaption) -> std::optional<Ui::PreparedFile> {
+			const auto media = item->media();
+			if (!media) {
+				return std::nullopt;
+			}
+			TextWithTags caption;
+			if (withCaption && !dropCaptions) {
+				const auto &orig = item->originalText();
+				if (!orig.text.isEmpty()) {
+					caption = TextWithTags{
+						orig.text,
+						TextUtilities::ConvertEntitiesToTextTags(orig.entities),
+					};
+				}
+			}
+			if (const auto photo = media->photo()) {
+				const auto pm = photo->createMediaView();
+				QImage img;
+				if (const auto large = pm->image(Data::PhotoSize::Large)) {
+					img = large->original();
+				} else if (const auto small = pm->image(Data::PhotoSize::Small)) {
+					img = small->original();
+				}
+				if (img.isNull()) {
+					Ui::Toast::Show(
+						u"Please open or download the photo first."_q);
+					return std::nullopt;
+				}
+				QByteArray bytes;
+				QBuffer buf(&bytes);
+				buf.open(QIODevice::WriteOnly);
+				img.save(&buf, "JPEG", 92);
+				Ui::PreparedFile file(QString());
+				file.type = Ui::PreparedFile::Type::Photo;
+				file.displayName = u"photo.jpg"_q;
+				file.content = bytes;
+				file.size = bytes.size();
+				file.originalDimensions = img.size();
+				file.shownDimensions = img.size();
+				file.caption = std::move(caption);
+				file.ttlSeconds = 0;
+				file.information = std::make_unique<Ui::PreparedFileInformation>();
+				file.information->filemime = u"image/jpeg"_q;
+				file.information->media = Ui::PreparedFileInformation::Image{
+					.data = std::move(img),
+					.bytes = std::move(bytes),
+					.format = "JPEG"_q,
+				};
+				return file;
+			}
+			if (const auto doc = media->document()) {
+				const auto dm = doc->createMediaView();
+				const auto path = doc->filepath(true);
+				const auto rawBytes = path.isEmpty() ? dm->bytes() : QByteArray();
+				if (path.isEmpty() && rawBytes.isEmpty()) {
+					Ui::Toast::Show(
+						u"Please download the file first before forwarding."_q);
+					return std::nullopt;
+				}
+				Ui::PreparedFile file(path);
+				file.type = doc->isVideoFile()
+					? Ui::PreparedFile::Type::Video
+					: Ui::PreparedFile::Type::File;
+				file.displayName = doc->filename().isEmpty()
+					? (doc->isVideoFile() ? u"video.mp4"_q : u"file"_q)
+					: doc->filename();
+				file.content = rawBytes;
+				file.size = path.isEmpty() ? rawBytes.size() : doc->size;
+				file.originalDimensions = doc->dimensions;
+				file.shownDimensions = doc->dimensions;
+				file.caption = std::move(caption);
+				file.ttlSeconds = 0;
+				return file;
+			}
+			return std::nullopt;
+		};
+
+		for (size_t i = 0; i < protectedItems.size();) {
+			const auto item = protectedItems[i];
+			const auto gid = item->groupId();
+			if (gid) {
+				Ui::PreparedList list;
+				auto sendType = SendMediaType::File;
+				size_t j = i;
+				while (j < protectedItems.size()
+					&& protectedItems[j]->groupId() == gid) {
+					if (auto pf = buildPreparedFromItem(
+							protectedItems[j],
+							true)) {
+						if (pf->type == Ui::PreparedFile::Type::Photo
+							|| pf->type == Ui::PreparedFile::Type::Video) {
+							sendType = SendMediaType::Photo;
+						}
+						list.files.push_back(std::move(*pf));
+					}
+					++j;
+				}
+				if (list.files.size() > 1) {
+					sendFiles(
+						std::move(list),
+						sendType,
+						std::make_shared<SendingAlbum>(),
+						action);
+				} else if (list.files.size() == 1) {
+					sendFiles(std::move(list), sendType, nullptr, action);
+				}
+				i = j;
+				continue;
+			}
+
+			if (auto pf = buildPreparedFromItem(item, true)) {
+				const auto sendType =
+					(pf->type == Ui::PreparedFile::Type::Photo
+						|| pf->type == Ui::PreparedFile::Type::Video)
+					? SendMediaType::Photo
+					: SendMediaType::File;
+				Ui::PreparedList list;
+				list.files.push_back(std::move(*pf));
+				sendFiles(std::move(list), sendType, nullptr, action);
+			} else if (!item->media()) {
+				const auto &orig = item->originalText();
+				if (!orig.text.isEmpty()) {
+					MessageToSend msg(action);
+					msg.textWithTags = TextWithTags{
+						orig.text,
+						TextUtilities::ConvertEntitiesToTextTags(orig.entities),
+					};
+					sendMessage(std::move(msg));
+				}
+			}
+			++i;
+		}
+
+		if (!normalItems.empty()) {
+			draft.items = std::move(normalItems);
+			return forwardMessages(
+				std::move(draft),
+				action,
+				std::move(successCallback),
+				std::move(sentCallback));
+		}
+		if (successCallback) {
+			successCallback();
+		}
+		if (sentCallback) {
+			sentCallback({});
+		}
+		return {};
+	}
 
 	auto &histories = _session->data().histories();
 

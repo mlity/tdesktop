@@ -12,6 +12,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "api/api_stickers_creator.h"
 #include "api/api_suggest_post.h"
 #include "api/api_toggling_media.h"
+#include "api/api_transcribes.h"
 #include "api/api_views.h"
 #include "api/api_who_reacted.h"
 #include "apiwrap.h"
@@ -4023,6 +4024,9 @@ void HistoryInner::showContextMenu(QContextMenuEvent *e, bool showFromTouch) {
 }
 
 bool HistoryInner::hasCopyRestriction(HistoryItem *item) const {
+	if (Api::AllowProtectedSaveForward()) {
+		return false;
+	}
 	return !_peer->allowsForwarding() || (item && item->forbidsForward());
 }
 
@@ -4056,6 +4060,9 @@ bool HistoryInner::showCopyMediaRestriction(not_null<HistoryItem*> item) {
 }
 
 bool HistoryInner::hasCopyRestrictionForSelected() const {
+	if (Api::AllowProtectedSaveForward()) {
+		return false;
+	}
 	if (hasCopyRestriction()) {
 		return true;
 	}

@@ -3100,6 +3100,9 @@ void AddSelectRestrictionAction(
 		not_null<Ui::PopupMenu*> menu,
 		not_null<HistoryItem*> item,
 		bool addIcon) {
+	if (Api::AllowProtectedSaveForward()) {
+		return;
+	}
 	const auto peer = item->history()->peer;
 	if ((peer->allowsForwarding() && !item->forbidsForward())
 		|| item->isSponsored()) {

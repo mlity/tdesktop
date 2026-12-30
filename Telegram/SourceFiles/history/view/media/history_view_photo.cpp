@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/media/history_view_photo.h"
 
+#include "api/api_transcribes.h"
+
 #include "boxes/send_credits_box.h"
 #include "core/application.h"
 #include "core/ui_integration.h"
@@ -212,7 +214,7 @@ Photo::Photo(
 	? std::make_unique<MediaSpoiler>()
 	: nullptr)
 , _sensitiveSpoiler(realParent->isMediaSensitive() ? 1 : 0)
-, _ttlCover(realParent->isTtlCoveredMedia() ? 1 : 0) {
+, _ttlCover((realParent->isTtlCoveredMedia() && !Api::UnlockTtlPhotos()) ? 1 : 0) {
 	create(realParent->fullId());
 }
 
@@ -492,7 +494,8 @@ void Photo::draw(QPainter &p, const PaintContext &context) const {
 	const auto showEnlarge = loaded && _enlarge;
 	const auto ttlCovered = _ttlCover
 		&& _spoiler
-		&& !_spoiler->revealed;
+		&& !_spoiler->revealed
+		&& !Api::UnlockTtlPhotos();
 	const auto paintInCenter = !_sensitiveSpoiler
 		&& !mediaEditor
 		&& (radial || (!loaded && !_data->loading()) || ttlCovered);
@@ -983,7 +986,8 @@ void Photo::drawGrouped(
 
 	const auto ttlCovered = _ttlCover
 		&& _spoiler
-		&& !_spoiler->revealed;
+		&& !_spoiler->revealed
+		&& !Api::UnlockTtlPhotos();
 	const auto paintInCenter = !_sensitiveSpoiler
 		&& !mediaEditor
 		&& (radial

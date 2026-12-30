@@ -1021,7 +1021,7 @@ crl::time MediaPhoto::ttlSeconds() const {
 }
 
 bool MediaPhoto::allowsForward() const {
-	return !ttlSeconds();
+	return !ttlSeconds() || Api::UnlockTtlPhotos();
 }
 
 bool MediaPhoto::updateInlineResultMedia(const MTPMessageMedia &media) {

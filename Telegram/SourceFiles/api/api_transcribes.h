@@ -25,6 +25,9 @@ enum class TranscriptionResult : uchar;
 
 namespace Api {
 
+[[nodiscard]] bool AllowProtectedSaveForward();
+[[nodiscard]] bool UnlockTtlPhotos();
+
 struct SummaryEntry {
 	TextWithEntities result;
 	LanguageId languageId;
@@ -113,11 +116,9 @@ private:
 
 	struct LocalSttConfig {
 		bool enabled = true;
-		QString url = u"http://127.0.0.1:8765/transcribe"_q;
-		QString healthUrl = u"http://127.0.0.1:8765/health"_q;
-		int timeoutSec = 180;
-		QString fieldName = u"file"_q;
+		QByteArray rawJson;
 	};
+	struct LocalBridgeState;
 
 	LocalSttConfig _localSttConfig;
 	bool _localSttConfigLoaded = false;
@@ -126,7 +127,7 @@ private:
 	mutable base::flat_map<FullMsgId, Entry> _map;
 	base::flat_map<uint64, FullMsgId> _ids;
 	std::unique_ptr<Speech::Transcriber> _local;
-	std::unique_ptr<QNetworkAccessManager> _localHttp;
+	std::shared_ptr<LocalBridgeState> _localBridge;
 	base::flat_map<FullMsgId, rpl::lifetime> _localHttpDownloads;
 	std::shared_ptr<bool> _localAlive = std::make_shared<bool>(true);
 	FullMsgId _localId;

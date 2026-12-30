@@ -9,6 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "api/api_cloud_password.h"
 #include "api/api_text_entities.h"
+#include "api/api_transcribes.h"
 #include "apiwrap.h"
 #include "boxes/peers/add_bot_to_chat_box.h"
 #include "boxes/peers/community_box.h"
@@ -157,7 +158,8 @@ base::options::toggle OptionExternalMediaViewer({
 [[nodiscard]] bool HasSavingRestriction(HistoryItem *item) {
 	return item
 		&& (item->forbidsSaving()
-			|| !item->history()->peer->allowsForwarding());
+			|| (!item->history()->peer->allowsForwarding()
+				&& !Api::AllowProtectedSaveForward()));
 }
 
 class MainWindowShow final : public ChatHelpers::Show {

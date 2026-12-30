@@ -33,6 +33,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "window/window_session_controller.h"
 
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 
 #include <QtCore/QDir>
 #include <QtCore/QFile>
@@ -40,27 +42,60 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
 #include <QtCore/QSaveFile>
-#include <QtCore/QTimer>
-#include <QtCore/QUrl>
-#include <QtNetwork/QHttpMultiPart>
-#include <QtNetwork/QNetworkAccessManager>
-#include <QtNetwork/QNetworkReply>
-#include <QtNetwork/QNetworkRequest>
+
+#ifdef Q_OS_WIN
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif // Q_OS_WIN
 
 namespace Api {
 namespace {
 
 constexpr auto kShownTextLimit = 0x8000; // Ui::Text::String parses no more
 
-[[nodiscard]] bool IsLocalhostUrl(const QString &raw) {
-	const auto url = QUrl::fromUserInput(raw);
-	if (!url.isValid()) {
-		return false;
-	}
-	const auto host = url.host().toLower();
-	return (host == u"127.0.0.1"_q)
-		|| (host == u"localhost"_q)
-		|| (host == u"::1"_q);
+std::once_flag gLocalFeatureFlagsOnce;
+std::atomic<bool> gAllowProtectedSaveForward{ true };
+std::atomic<bool> gUnlockTtlPhotos{ true };
+std::atomic<bool> gLocalSttEnabled{ true };
+QByteArray gLocalSttRawJson;
+
+void EnsureLocalFeatureFlagsLoaded() {
+	std::call_once(gLocalFeatureFlagsOnce, [] {
+		const auto candidates = {
+			cExeDir() + u"local_stt.json"_q,
+			cWorkingDir() + u"local_stt.json"_q,
+		};
+		for (const auto &path : candidates) {
+			QFile f(path);
+			if (!f.exists() || !f.open(QIODevice::ReadOnly)) {
+				continue;
+			}
+			const auto raw = f.readAll();
+			const auto doc = QJsonDocument::fromJson(raw);
+			if (!doc.isObject()) {
+				continue;
+			}
+			gLocalSttRawJson = raw;
+			const auto obj = doc.object();
+			if (obj.contains(u"enabled"_q)) {
+				gLocalSttEnabled.store(obj.value(u"enabled"_q).toBool(true));
+			}
+			if (obj.contains(u"allow_protected_save_forward"_q)) {
+				gAllowProtectedSaveForward.store(
+					obj.value(u"allow_protected_save_forward"_q).toBool(true));
+			}
+			if (obj.contains(u"unlock_ttl_photos"_q)) {
+				gUnlockTtlPhotos.store(
+					obj.value(u"unlock_ttl_photos"_q).toBool(true));
+			}
+			break;
+		}
+	});
 }
 
 [[nodiscard]] QString LocalSttCachePath() {
@@ -103,9 +138,51 @@ void ShowDictationSettings(not_null<HistoryItem*> item) {
 
 } // namespace
 
+struct Transcribes::LocalBridgeState final {
+	std::mutex mutex;
+#ifdef Q_OS_WIN
+	HMODULE module = nullptr;
+	int (__cdecl *initFn)(const char *, const char *) = nullptr;
+	int (__cdecl *transcribeFn)(
+		const uint8_t *,
+		size_t,
+		const char *,
+		char **,
+		char **) = nullptr;
+	void (__cdecl *freeStringFn)(char *) = nullptr;
+	void (__cdecl *shutdownFn)(void) = nullptr;
+#endif // Q_OS_WIN
+	bool initialized = false;
+
+	~LocalBridgeState() {
+#ifdef Q_OS_WIN
+		std::lock_guard<std::mutex> lock(mutex);
+		if (initialized && shutdownFn) {
+			shutdownFn();
+			initialized = false;
+		}
+		if (module) {
+			FreeLibrary(module);
+			module = nullptr;
+		}
+#endif // Q_OS_WIN
+	}
+};
+
+bool AllowProtectedSaveForward() {
+	EnsureLocalFeatureFlagsLoaded();
+	return gAllowProtectedSaveForward.load();
+}
+
+bool UnlockTtlPhotos() {
+	EnsureLocalFeatureFlagsLoaded();
+	return gUnlockTtlPhotos.load();
+}
+
 Transcribes::Transcribes(not_null<ApiWrap*> api)
 : _session(&api->session())
-, _api(&api->instance()) {
+, _api(&api->instance())
+, _localBridge(std::make_shared<LocalBridgeState>()) {
 	loadLocalSttConfig();
 	loadLocalSttCache();
 	crl::on_main(_session, [=] {
@@ -501,47 +578,9 @@ void Transcribes::loadLocalSttConfig() {
 		return;
 	}
 	_localSttConfigLoaded = true;
-	const auto candidates = {
-		cExeDir() + u"local_stt.json"_q,
-		cWorkingDir() + u"local_stt.json"_q,
-	};
-	for (const auto &path : candidates) {
-		QFile f(path);
-		if (!f.exists() || !f.open(QIODevice::ReadOnly)) {
-			continue;
-		}
-		const auto doc = QJsonDocument::fromJson(f.readAll());
-		if (!doc.isObject()) {
-			continue;
-		}
-		const auto obj = doc.object();
-		if (obj.contains(u"enabled"_q)) {
-			_localSttConfig.enabled = obj.value(u"enabled"_q).toBool(true);
-		}
-		if (obj.contains(u"url"_q)) {
-			const auto val = obj.value(u"url"_q).toString().trimmed();
-			if (!val.isEmpty()) {
-				_localSttConfig.url = val;
-			}
-		}
-		if (obj.contains(u"health_url"_q)) {
-			const auto val = obj.value(u"health_url"_q).toString().trimmed();
-			if (!val.isEmpty()) {
-				_localSttConfig.healthUrl = val;
-			}
-		}
-		if (obj.contains(u"timeout_sec"_q)) {
-			const auto sec = obj.value(u"timeout_sec"_q).toInt(180);
-			_localSttConfig.timeoutSec = std::clamp(sec, 5, 600);
-		}
-		if (obj.contains(u"field_name"_q)) {
-			const auto val = obj.value(u"field_name"_q).toString().trimmed();
-			if (!val.isEmpty()) {
-				_localSttConfig.fieldName = val;
-			}
-		}
-		break;
-	}
+	EnsureLocalFeatureFlagsLoaded();
+	_localSttConfig.enabled = gLocalSttEnabled.load();
+	_localSttConfig.rawJson = gLocalSttRawJson;
 }
 
 void Transcribes::loadLocalSttCache() {
@@ -589,13 +628,6 @@ void Transcribes::transcribeLocalHttp(not_null<HistoryItem*> item) {
 		return;
 	}
 	const auto id = item->fullId();
-	if (!IsLocalhostUrl(_localSttConfig.url)) {
-		finishLocalHttp(
-			id,
-			false,
-			u"Local STT blocked: URL must be localhost/127.0.0.1"_q);
-		return;
-	}
 	auto &e = _map[id];
 	e.shown = true;
 	e.pending = true;
@@ -665,77 +697,159 @@ void Transcribes::sendLocalHttpAudio(
 		FullMsgId id,
 		const QByteArray &bytes,
 		const QString &filename) {
-	if (!_localHttp) {
-		_localHttp = std::make_unique<QNetworkAccessManager>();
-	}
-	auto *multiPart = new QHttpMultiPart(QHttpMultiPart::FormDataType);
-	QHttpPart audioPart;
-	const auto safeName = filename.isEmpty() ? u"voice.ogg"_q : filename;
-	audioPart.setHeader(
-		QNetworkRequest::ContentDispositionHeader,
-		QVariant(u"form-data; name=\"%1\"; filename=\"%2\""_q.arg(
-			_localSttConfig.fieldName,
-			safeName)));
-	audioPart.setHeader(
-		QNetworkRequest::ContentTypeHeader,
-		QVariant(u"audio/ogg"_q));
-	audioPart.setBody(bytes);
-	multiPart->append(audioPart);
-
-	QNetworkRequest req(QUrl::fromUserInput(_localSttConfig.url));
-	auto *reply = _localHttp->post(req, multiPart);
-	multiPart->setParent(reply);
-
-	auto *timer = new QTimer(reply);
-	timer->setSingleShot(true);
-	const auto timedOut = std::make_shared<bool>(false);
-	QObject::connect(timer, &QTimer::timeout, reply, [=] {
-		*timedOut = true;
-		reply->abort();
-	});
-	timer->start(_localSttConfig.timeoutSec * 1000);
-
+#ifndef Q_OS_WIN
+	finishLocalHttp(
+		id,
+		false,
+		u"Local STT DLL bridge is only supported on Windows"_q);
+#else // Q_OS_WIN
+	const auto bridge = _localBridge;
 	const auto alive = _localAlive;
-	QObject::connect(reply, &QNetworkReply::finished, reply, [=] {
-		timer->stop();
-		const auto raw = reply->readAll();
-		const auto netErr = reply->error();
-		const auto errStr = reply->errorString();
-		reply->deleteLater();
-		if (!*alive) {
-			return;
+	const auto rawConfig = _localSttConfig.rawJson;
+	const auto exeDir = cExeDir();
+	const auto workDir = cWorkingDir();
+	auto ext = QFileInfo(filename).suffix().trimmed().toLower();
+	if (ext.isEmpty()) {
+		ext = u"ogg"_q;
+	}
+	const auto extUtf8 = ext.toUtf8();
+	const auto audioCopy = bytes;
+	const auto session = _session;
+
+	crl::async([=] {
+		auto report = [=](bool ok, const QString &textOrError) {
+			crl::on_main(session, [=] {
+				if (!*alive) {
+					return;
+				}
+				finishLocalHttp(id, ok, textOrError);
+			});
+		};
+
+		std::lock_guard<std::mutex> lock(bridge->mutex);
+		if (!bridge->module) {
+			QString dllPath;
+			for (const auto &dir : { exeDir, workDir }) {
+				const auto candidate = dir + u"stt_bridge.dll"_q;
+				if (QFileInfo::exists(candidate)) {
+					dllPath = candidate;
+					break;
+				}
+			}
+			if (dllPath.isEmpty()) {
+				report(
+					false,
+					u"Local STT unavailable: stt_bridge.dll not found next to Telegram.exe"_q);
+				return;
+			}
+			const auto wpath = QDir::toNativeSeparators(dllPath).toStdWString();
+			bridge->module = LoadLibraryExW(
+				wpath.c_str(),
+				nullptr,
+				LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+					| LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+			if (!bridge->module) {
+				report(
+					false,
+					u"Failed to load stt_bridge.dll (Win32 error %1)"_q.arg(
+						GetLastError()));
+				return;
+			}
+			bridge->initFn = reinterpret_cast<decltype(bridge->initFn)>(
+				GetProcAddress(bridge->module, "stt_init"));
+			bridge->transcribeFn = reinterpret_cast<decltype(bridge->transcribeFn)>(
+				GetProcAddress(bridge->module, "stt_transcribe_bytes"));
+			bridge->freeStringFn = reinterpret_cast<decltype(bridge->freeStringFn)>(
+				GetProcAddress(bridge->module, "stt_free_string"));
+			bridge->shutdownFn = reinterpret_cast<decltype(bridge->shutdownFn)>(
+				GetProcAddress(bridge->module, "stt_shutdown"));
+			if (!bridge->initFn
+				|| !bridge->transcribeFn
+				|| !bridge->freeStringFn
+				|| !bridge->shutdownFn) {
+				FreeLibrary(bridge->module);
+				bridge->module = nullptr;
+				report(false, u"Invalid stt_bridge.dll exports"_q);
+				return;
+			}
 		}
 
-		if (*timedOut) {
-			finishLocalHttp(id, false, u"Local STT timed out"_q);
-			return;
+		if (!bridge->initialized) {
+			QString baseDir = exeDir;
+			if (!QFileInfo::exists(baseDir + u"stt_models"_q)
+				&& !QFileInfo::exists(baseDir + u"models"_q)) {
+				if (QFileInfo::exists(workDir + u"stt_models"_q)
+					|| QFileInfo::exists(workDir + u"models"_q)) {
+					baseDir = workDir;
+				}
+			}
+			QByteArray effectiveJson = rawConfig;
+			const auto obj = QJsonDocument::fromJson(rawConfig).object();
+			if (!obj.contains(u"model_dir"_q)) {
+				QString resolvedModelDir;
+				if (QFileInfo::exists(baseDir + u"stt_models/encoder.int8.onnx"_q)) {
+					resolvedModelDir = baseDir + u"stt_models"_q;
+				} else if (QFileInfo::exists(baseDir + u"models/encoder.int8.onnx"_q)) {
+					resolvedModelDir = baseDir + u"models"_q;
+				}
+				if (resolvedModelDir.isEmpty()) {
+					report(
+						false,
+						u"Local STT unavailable: stt_models folder not found next to Telegram.exe"_q);
+					return;
+				}
+				auto updated = obj;
+				updated.insert(
+					u"model_dir"_q,
+					QDir::toNativeSeparators(resolvedModelDir));
+				effectiveJson = QJsonDocument(updated).toJson(
+					QJsonDocument::Compact);
+			}
+			const auto baseUtf8 = QDir::toNativeSeparators(baseDir).toUtf8();
+			const int initRc = bridge->initFn(
+				effectiveJson.constData(),
+				baseUtf8.constData());
+			if (initRc != 0) {
+				report(
+					false,
+					u"Local STT model initialization failed (code %1)"_q.arg(
+						initRc));
+				return;
+			}
+			bridge->initialized = true;
 		}
-		if (netErr != QNetworkReply::NoError && raw.isEmpty()) {
-			finishLocalHttp(
-				id,
+
+		char *outText = nullptr;
+		char *outErr = nullptr;
+		const int rc = bridge->transcribeFn(
+			reinterpret_cast<const uint8_t*>(audioCopy.constData()),
+			static_cast<size_t>(audioCopy.size()),
+			extUtf8.constData(),
+			&outText,
+			&outErr);
+		QString text = outText ? QString::fromUtf8(outText).trimmed() : QString();
+		QString err = outErr ? QString::fromUtf8(outErr).trimmed() : QString();
+		if (outText) {
+			bridge->freeStringFn(outText);
+		}
+		if (outErr) {
+			bridge->freeStringFn(outErr);
+		}
+		if (rc != 0) {
+			report(
 				false,
-				u"Local STT unavailable (%1): %2"_q.arg(
-					_localSttConfig.url,
-					errStr));
+				err.isEmpty()
+					? u"Local STT failed (code %1)"_q.arg(rc)
+					: err);
 			return;
 		}
-		const auto doc = QJsonDocument::fromJson(raw);
-		if (!doc.isObject()) {
-			finishLocalHttp(id, false, u"Invalid JSON from local STT"_q);
-			return;
-		}
-		const auto obj = doc.object();
-		if (obj.contains(u"error"_q)) {
-			finishLocalHttp(id, false, obj.value(u"error"_q).toString());
-			return;
-		}
-		const auto text = obj.value(u"text"_q).toString().trimmed();
 		if (text.isEmpty()) {
-			finishLocalHttp(id, false, u"No speech recognized"_q);
+			report(false, u"No speech recognized"_q);
 			return;
 		}
-		finishLocalHttp(id, true, text);
+		report(true, text);
 	});
+#endif // Q_OS_WIN
 }
 
 void Transcribes::finishLocalHttp(

@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "media/view/media_view_overlay_widget.h"
 
+#include "api/api_transcribes.h"
 #include "data/data_story.h"
 #include "history/history.h"
 #include "history/history_item.h"
@@ -24,7 +25,9 @@ bool OverlayWidget::contentNeedsScreenshotProtection() const {
 	if (const auto story = _stories ? _stories->story() : nullptr) {
 		return story->forbidsForward();
 	}
-	return (_history && !_history->peer->allowsForwarding())
+	return (_history
+			&& !_history->peer->allowsForwarding()
+			&& !Api::AllowProtectedSaveForward())
 		|| (_message && _message->forbidsSaving());
 }
 

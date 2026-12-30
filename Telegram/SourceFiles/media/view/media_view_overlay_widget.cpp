@@ -10,6 +10,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "api/api_attached_stickers.h"
 #include "api/api_peer_photo.h"
 #include "api/api_polls.h"
+#include "api/api_transcribes.h"
 #include "apiwrap.h"
 #include "base/platform/base_platform_haptic.h"
 #include "base/platform/base_platform_info.h"
@@ -1409,7 +1410,12 @@ void OverlayWidget::markTimedMediaRead() {
 	const auto item = _message;
 	if (!item || !item->isTtlCoveredMedia()) {
 		return;
-	} else if (item->isIncomingUnreadMedia()) {
+	}
+	if (const auto media = item->media()
+		; media && media->photo() && media->ttlSeconds() && Api::UnlockTtlPhotos()) {
+		return;
+	}
+	if (item->isIncomingUnreadMedia()) {
 		item->history()->session().api().markContentsRead(item);
 	}
 }
@@ -1420,6 +1426,9 @@ void OverlayWidget::checkSingleViewMediaBurn() {
 		return;
 	}
 	const auto media = item->media();
+	if (media && media->photo() && media->ttlSeconds() && Api::UnlockTtlPhotos()) {
+		return;
+	}
 	if (media
 		&& media->ttlSecondsSingleView()
 		&& item->isTtlCoveredMedia()) {
@@ -1481,7 +1490,9 @@ bool OverlayWidget::hasCopyMediaRestriction(bool skipPremiumCheck) const {
 			? !story->canDownloadIfPremium()
 			: !story->canDownloadChecked();
 	}
-	return (_history && !_history->peer->allowsForwarding())
+	return (_history
+			&& !_history->peer->allowsForwarding()
+			&& !Api::AllowProtectedSaveForward())
 		|| (_message && _message->forbidsSaving())
 		|| _screenshotProtected;
 }
@@ -2437,7 +2448,9 @@ void OverlayWidget::fillContextMenuActions(
 	if ((photoImage || fileImage)
 		&& !hasCopyMediaRestriction()
 		&& !(invoice && invoice->isPaidMedia)
-		&& !(messageMedia && messageMedia->ttlSeconds())) {
+		&& !(messageMedia
+			&& messageMedia->ttlSeconds()
+			&& !Api::UnlockTtlPhotos())) {
 		const auto image = photoImage
 			? photoImage->original()
 			: _staticContent;
