@@ -127,33 +127,11 @@ jobs:
           path: ${{ env.LibrariesPath }}
           key: ${{ runner.OS }}-x64-libs-${{ env.CACHE_KEY }}
 
-      - name: Increase Windows pagefile
+      - name: Check Windows memory and pagefile
         shell: pwsh
         run: |
-          $drives = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Name -in 'C', 'D' } | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free / 1GB, 1)}}
-          $drives | Format-Table -AutoSize
-          $target = $drives | Sort-Object FreeGB -Descending | Select-Object -First 1
-          if ($target -and $target.FreeGB -ge 25) {
-            try {
-              $cs = Get-CimInstance -ClassName Win32_ComputerSystem
-              if ($cs.AutomaticManagedPagefile) {
-                Set-CimInstance -InputObject $cs -Property @{ AutomaticManagedPagefile = $false }
-              }
-              $pfPath = "$($target.Name):\pagefile.sys"
-              $existing = Get-CimInstance -ClassName Win32_PageFileSetting -ErrorAction SilentlyContinue | Where-Object { $_.Name -ieq $pfPath }
-              if ($existing) {
-                Set-CimInstance -InputObject $existing -Property @{ InitialSize = 16384; MaximumSize = 24576 }
-              } else {
-                New-CimInstance -ClassName Win32_PageFileSetting -Property @{ Name = $pfPath; InitialSize = 16384; MaximumSize = 24576 } | Out-Null
-              }
-              Write-Host "Configured pagefile on $pfPath (16384-24576 MB)."
-            } catch {
-              Write-Warning "Could not update pagefile: $_"
-            }
-          } else {
-            Write-Warning "Skipped pagefile increase: insufficient free space (< 25 GB)."
-          }
-          Get-CimInstance -ClassName Win32_PageFileSetting -ErrorAction SilentlyContinue | Select-Object Name, InitialSize, MaximumSize | Format-Table -AutoSize
+          Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Name -in 'C', 'D' } | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free / 1GB, 1)}} | Format-Table -AutoSize
+          Get-CimInstance -ClassName Win32_OperatingSystem | Select-Object @{N='TotalRAM_GB';E={[math]::Round($_.TotalVisibleMemorySize / 1MB, 1)}}, @{N='FreeRAM_GB';E={[math]::Round($_.FreePhysicalMemory / 1MB, 1)}} | Format-Table -AutoSize
           Get-CimInstance -ClassName Win32_PageFileUsage -ErrorAction SilentlyContinue | Select-Object Name, AllocatedBaseSize, CurrentUsage, PeakUsage | Format-Table -AutoSize
 
       - name: Configure and Build Telegram Desktop (Release x64)
@@ -164,7 +142,7 @@ jobs:
           cd %TBUILD%\%REPO_NAME%\Telegram
 
           @echo off
-          call configure.bat x64 ^
+          call configure.bat -G "Ninja Multi-Config" ^
           -D TDESKTOP_API_ID=%TDESKTOP_API_ID% ^
           -D TDESKTOP_API_HASH=%TDESKTOP_API_HASH% ^
           -D CMAKE_CONFIGURATION_TYPES=Release ^
@@ -174,7 +152,7 @@ jobs:
           @echo on
           if errorlevel 1 exit /b 1
 
-          cmake --build ..\out --config Release --parallel 2 -- /m:2 /p:CL_MPCount=2
+          cmake --build ..\out --config Release --parallel 2 || cmake --build ..\out --config Release --parallel 1
           if errorlevel 1 exit /b 1
 
       - name: Package Portable Artifact
