@@ -4249,7 +4249,7 @@ FullMsgId ApiWrap::forwardMessages(
 				QBuffer buf(&bytes);
 				buf.open(QIODevice::WriteOnly);
 				img.save(&buf, "JPEG", 92);
-				Ui::PreparedFile file(QString());
+				auto file = Ui::PreparedFile(QString());
 				file.type = Ui::PreparedFile::Type::Photo;
 				file.displayName = u"photo.jpg"_q;
 				file.content = bytes;
